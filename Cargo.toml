@@ -8,13 +8,31 @@ publish = false
 name = "postgres_operator"
 path = "src/lib.rs"
 
+[[bin]]
+name = "postgres-operator"
+path = "src/main.rs"
+
 [dependencies]
+axum = "0.8"
+futures = "0.3"
+# metav1::Time wraps jiff::Timestamp; std enables Timestamp::now, which
+# k8s-openapi's own jiff dependency leaves off.
+jiff = { version = "0.2", features = ["std"] }
 # Exactly one k8s-openapi version feature may be enabled; keep it the newest
 # the pinned release offers, and keep schemars on for Quantity's schema.
 k8s-openapi = { version = "0.29", features = ["v1_37", "schemars"] }
 kube = { version = "5", features = ["runtime", "derive", "client", "rustls-tls"] }
+# kube 5.2 emits no controller metrics, so the operator instruments itself
+# through the metrics facade and serves that registry on /metrics.
+# Version must match metrics-exporter-prometheus' own metrics dependency.
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 rand = "0.9"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 # the CustomResource derive macro expands to serde_json paths
 serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
