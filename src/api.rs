@@ -285,6 +285,13 @@ impl PostgresClusterSpec {
             }
             for database in &user.databases {
                 validate_identifier("bootstrap.users[].databases[]", database)?;
+                // `\c` to an undeclared database aborts the one-shot
+                // bootstrap replay, wedging the cluster.
+                if !self.bootstrap.databases.iter().any(|d| d.name == *database) {
+                    return Err(format!(
+                        "bootstrap.users[].databases[] {database:?} is not declared in bootstrap.databases"
+                    ));
+                }
             }
         }
 
@@ -685,6 +692,27 @@ mod tests {
 
         let spec = spec_from(r#"{"bootstrap":{"databases":[{"name":"orders"}]}}"#);
         assert_eq!(spec.validate(), Ok(()), "owner is optional");
+    }
+
+    #[test]
+    fn validate_requires_user_databases_to_be_declared() {
+        let spec = spec_from(
+            r#"{"bootstrap":{"databases":[{"name":"orders"}],
+                "users":[{"name":"app","databases":["ghost"],"privileges":"readwrite"}]}}"#,
+        );
+        assert_eq!(
+            spec.validate(),
+            Err(
+                "bootstrap.users[].databases[] \"ghost\" is not declared in bootstrap.databases"
+                    .to_string()
+            )
+        );
+
+        let spec = spec_from(
+            r#"{"bootstrap":{"databases":[{"name":"orders"}],
+                "users":[{"name":"app","databases":["orders"],"privileges":"readwrite"}]}}"#,
+        );
+        assert_eq!(spec.validate(), Ok(()));
     }
 
     #[test]

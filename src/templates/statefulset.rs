@@ -294,10 +294,27 @@ pub fn bootstrap_sql(bootstrap: &BootstrapSpec) -> String {
                     ] {
                         sql.push_str(&format!("{statement} TO \"{}\";\n", user.name));
                     }
-                    sql.push_str(&format!(
-                        "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES, SEQUENCES TO \"{}\";\n",
-                        user.name
-                    ));
+                    // One object class per statement (`ON TABLES, SEQUENCES` is
+                    // a syntax error), scoped to the owner's future objects:
+                    // without FOR ROLE the defaults only cover objects created
+                    // by the bootstrap superuser, of which there are none.
+                    let owner = bootstrap
+                        .databases
+                        .iter()
+                        .find(|d| d.name == *database)
+                        .and_then(|d| d.owner.as_deref());
+                    for object in ["TABLES", "SEQUENCES"] {
+                        match owner {
+                            Some(owner) => sql.push_str(&format!(
+                                "ALTER DEFAULT PRIVILEGES FOR ROLE \"{owner}\" IN SCHEMA public GRANT ALL ON {object} TO \"{}\";\n",
+                                user.name
+                            )),
+                            None => sql.push_str(&format!(
+                                "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON {object} TO \"{}\";\n",
+                                user.name
+                            )),
+                        }
+                    }
                 }
             }
         }
@@ -814,7 +831,8 @@ CREATE DATABASE "orders" OWNER "orders_app";
 GRANT ALL PRIVILEGES ON SCHEMA public TO "orders_app";
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "orders_app";
 GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "orders_app";
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES, SEQUENCES TO "orders_app";
+ALTER DEFAULT PRIVILEGES FOR ROLE "orders_app" IN SCHEMA public GRANT ALL ON TABLES TO "orders_app";
+ALTER DEFAULT PRIVILEGES FOR ROLE "orders_app" IN SCHEMA public GRANT ALL ON SEQUENCES TO "orders_app";
 GRANT pg_read_all_data TO "reporting";
 EOSQL
   echo "bootstrap SQL written for the primary"
@@ -920,7 +938,16 @@ CREATE ROLE replication LOGIN REPLICATION PASSWORD '$REPLICATION_PASSWORD';
     #[test]
     fn bootstrap_sql_grants_readwrite_per_database() {
         let bootstrap = BootstrapSpec {
-            databases: Vec::new(),
+            databases: vec![
+                DatabaseSpec {
+                    name: "a".to_string(),
+                    owner: Some("app".to_string()),
+                },
+                DatabaseSpec {
+                    name: "b".to_string(),
+                    owner: None,
+                },
+            ],
             users: vec![UserSpec {
                 name: "app".to_string(),
                 databases: vec!["a".to_string(), "b".to_string()],
@@ -936,6 +963,8 @@ CREATE ROLE replication LOGIN REPLICATION PASSWORD '$REPLICATION_PASSWORD';
                 .count(),
             2
         );
+        assert_eq!(sql.matches("ALTER DEFAULT PRIVILEGES").count(), 4, "{sql}");
+        assert_eq!(sql.matches("FOR ROLE \"app\"").count(), 2, "{sql}");
     }
 
     #[test]

@@ -250,17 +250,17 @@ install_operator_image() {
 
 # Run SQL on the primary and print the single scalar it returns.
 pg_scalar() {
-  local pod="$1" sql="$2"
+  local pod="$1" sql="$2" db="${3:-postgres}"
   kubectl -n "$NAMESPACE" exec "$pod" -c postgres -- \
-    psql -U postgres -tAc "$sql" 2>/dev/null | tr -d '[:space:]'
+    psql -U postgres -d "$db" -tAc "$sql" 2>/dev/null | tr -d '[:space:]'
 }
 
-# scalar_is <description> <pod> <sql> <expected>: polled, because a just-Ready
+# scalar_is <description> <pod> <sql> <expected> [db]: polled, because a just-Ready
 # pod may still be settling (the walsender registers a moment after start).
 scalar_is() {
-  local desc="$1" pod="$2" sql="$3" expected="$4" actual="" attempt
+  local desc="$1" pod="$2" sql="$3" expected="$4" db="${5:-postgres}" actual="" attempt
   for attempt in 1 2 3 4 5 6; do
-    actual="$(pg_scalar "$pod" "$sql" || true)"
+    actual="$(pg_scalar "$pod" "$sql" "$db" || true)"
     [[ "$actual" == "$expected" ]] && break
     sleep 5
   done
@@ -285,7 +285,9 @@ count_is() {
 # and kubectl's jsonpath does not do nested ranges - hence one slice per call.
 ready_endpoints() {
   local service="$1" ready=0 slice state
-  while IFS= read -r slice; do
+  # kubectl's jsonpath output carries no trailing newline, so without the
+  # `|| [[ -n ... ]]` guard `read` silently drops the last slice name.
+  while IFS= read -r slice || [[ -n "$slice" ]]; do
     [[ -n "$slice" ]] || continue
     for state in $(kubectl -n "$NAMESPACE" get endpointslice "$slice" \
       -o 'jsonpath={.endpoints[*].conditions.ready}' 2>/dev/null); do
@@ -318,6 +320,15 @@ assert_cluster() {
   fail_if "[$name] $replicas pods Ready" \
     kubectl -n "$NAMESPACE" wait --for=condition=Ready pods \
     -l "$LABEL_CLUSTER=$name" --timeout=120s
+
+  # A restart means the one-shot bootstrap died mid-replay (ON_ERROR_STOP)
+  # and the pod came back half-initialised: Ready, but missing grants.
+  local ordinal restarts
+  for ((ordinal = 0; ordinal < replicas; ordinal++)); do
+    restarts="$(kubectl -n "$NAMESPACE" get pod "$name-$ordinal" \
+      -o 'jsonpath={.status.containerStatuses[?(@.name=="postgres")].restartCount}' 2>/dev/null || true)"
+    count_is "[$name] $name-$ordinal never restarted" "0" "${restarts:-unreadable}"
+  done
 
   fail_if "[$name] pg_isready succeeds on the primary" \
     kubectl -n "$NAMESPACE" exec "$primary" -c postgres -- pg_isready -U postgres
@@ -377,7 +388,7 @@ assert_user_writes() {
     env "PGPASSWORD=$password" psql -h "$host" -U "$user" -d orders -v ON_ERROR_STOP=1 -qc "$sql"
 
   scalar_is "[$name] the probe row landed in orders" \
-    "$primary" "SELECT count(*) > 0 FROM e2e_probe" "t"
+    "$primary" "SELECT count(*) > 0 FROM e2e_probe" "t" orders
 }
 
 assert_role_labels() {

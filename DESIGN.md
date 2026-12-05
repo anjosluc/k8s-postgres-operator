@@ -64,7 +64,7 @@ spec:
 | `resources` | ResourceRequirements? | — | postgres container |
 | `parameters` | map<string,string> | {} | extra postgresql.conf settings; key must match `^[A-Za-z_][A-Za-z0-9_.]{0,62}$`, value may not contain `\n`, `\r` or NUL; may NOT override operator-owned keys (reject in `validate()`) |
 | `bootstrap.databases[]` | {name, owner} | [] | applied on first primary boot only; `postgres`/`template0`/`template1` and duplicates rejected |
-| `bootstrap.users[]` | {name, databases[], privileges: readonly\|readwrite} | [] | LOGIN role + generated password; `postgres`/`replication`/`superuser` and duplicates rejected |
+| `bootstrap.users[]` | {name, databases[], privileges: readonly\|readwrite} | [] | LOGIN role + generated password; `postgres`/`replication`/`superuser` and duplicates rejected; every `databases[]` entry must be declared in `bootstrap.databases` |
 | `metrics.enabled` | bool | false | exporter sidecar + Service |
 
 Reuse `k8s_openapi` `Quantity` and
@@ -201,7 +201,15 @@ All carry ownerReferences -> the CR, and labels:
      `ON_ERROR_STOP` — permanent and invisible on every later restart — so a
      collision is rejected at admission instead. `superuser` as a user name
      would additionally collide with the `<name>-superuser` Secret and inject
-     the real superuser password into a login role.
+     the real superuser password into a login role. The same failure mode
+     rejects a `databases[]` entry that is not declared in
+     `bootstrap.databases`: the bootstrap SQL `\c`-connects to it before
+     granting, so an unknown name aborts the replay.
+   - `readwrite` grants: one object class per `ALTER DEFAULT PRIVILEGES`
+     statement (`ON TABLES, SEQUENCES` in one statement is a syntax error)
+     and scoped `FOR ROLE` the database's declared owner — without it the
+     defaults only cover objects created by the bootstrap superuser, so
+     they would never apply to the app's own tables.
 
 2. Ensure Secrets (create if missing; never regenerate existing passwords).
 3. Ensure ConfigMap (re-render; update on drift).
