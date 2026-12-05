@@ -1,6 +1,6 @@
 //! `PostgresCluster` v1alpha1 API types and spec validation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use k8s_openapi::{
     api::core::v1::ResourceRequirements,
@@ -12,11 +12,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::pgconfig::OPERATOR_OWNED_KEYS;
 
-/// Major versions this operator can run (no `pg_upgrade` in v1).
-pub const SUPPORTED_POSTGRES_VERSIONS: [&str; 3] = ["16", "17", "18"];
-
 /// Postgres identifier limit: 1 leading `[a-z_]` plus up to 62 `[a-z0-9_]`.
 const MAX_IDENTIFIER_LEN: usize = 63;
+
+/// Highest accepted `metadata.name` length: the binding `-headless` suffix
+/// keeps the derived Service, StatefulSet and pod names inside the 63-char
+/// DNS-label cap.
+pub const MAX_CLUSTER_NAME_LEN: usize = 54;
+
+/// Roles and databases the bootstrap already owns. A failed `CREATE ROLE` or
+/// `CREATE DATABASE` in initdb.d is permanent and invisible on every restart
+/// (replayed once, `ON_ERROR_STOP`), so a collision must be rejected before
+/// the first boot, not discovered after it.
+const RESERVED_USER_NAMES: [&str; 3] = ["postgres", "replication", "superuser"];
+const RESERVED_DATABASE_NAMES: [&str; 3] = ["postgres", "template0", "template1"];
+
+/// Parameter-key limit: 1 leading `[A-Za-z_]` plus up to 62 `[A-Za-z0-9_.]`.
+const MAX_PARAMETER_KEY_LEN: usize = 63;
 
 /// A PostgreSQL cluster: one fixed primary (pod 0) plus streaming replicas.
 #[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -33,11 +45,12 @@ const MAX_IDENTIFIER_LEN: usize = 63;
 pub struct PostgresClusterSpec {
     /// Total pods: primary (ordinal 0) plus replicas.
     #[serde(default = "default_replicas")]
+    #[schemars(range(min = 1))]
     pub replicas: u32,
 
-    /// Major version, one of [`SUPPORTED_POSTGRES_VERSIONS`].
+    /// Major version, one of [`PostgresVersion`].
     #[serde(default = "default_postgres_version")]
-    pub postgres_version: String,
+    pub postgres_version: PostgresVersion,
 
     /// Full image override; defaults to `postgres:<postgresVersion>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +162,30 @@ impl UserPrivileges {
     }
 }
 
+/// Major versions this operator can run (no `pg_upgrade` in v1). The enum is
+/// closed at admission: an unsupported major is rejected by serde and by the
+/// generated CRD enum, so the reconciler never sees one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub enum PostgresVersion {
+    #[serde(rename = "16")]
+    V16,
+    #[serde(rename = "17")]
+    V17,
+    #[serde(rename = "18")]
+    V18,
+}
+
+impl PostgresVersion {
+    /// Canonical version string, as it appears in the CR and the image tag.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V16 => "16",
+            Self::V17 => "17",
+            Self::V18 => "18",
+        }
+    }
+}
+
 /// Whether the exporter sidecar and the metrics Service are rendered.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -178,24 +215,44 @@ pub struct PostgresClusterStatus {
 impl PostgresClusterSpec {
     /// Cross-field rules from the design spec. The message is user facing.
     pub fn validate(&self) -> Result<(), String> {
-        if !SUPPORTED_POSTGRES_VERSIONS.contains(&self.postgres_version.as_str()) {
-            return Err(format!(
-                "spec.postgresVersion {:?} must be one of {}",
-                self.postgres_version,
-                SUPPORTED_POSTGRES_VERSIONS.join(", ")
-            ));
+        if self.replicas == 0 {
+            return Err("spec.replicas must be at least 1".to_string());
         }
 
-        for key in self.parameters.keys() {
-            if OPERATOR_OWNED_KEYS.contains(&key.as_str()) {
+        for (key, value) in &self.parameters {
+            validate_parameter_key(key)?;
+            // GUC names are case-insensitive, so `PORT` must not slip past a
+            // guard that only matches `port`.
+            if OPERATOR_OWNED_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
                 return Err(format!(
                     "spec.parameters may not override operator-owned key {key:?}"
                 ));
             }
+            // postgresql.conf is line-based and Postgres keeps the LAST
+            // occurrence of a key: a newline lets a value inject its own
+            // override of an operator-owned setting.
+            if value.contains(['\n', '\r', '\0']) {
+                return Err(format!(
+                    "spec.parameters value for {key:?} may not contain newline, carriage-return or NUL characters"
+                ));
+            }
         }
 
+        let mut seen_databases = HashSet::new();
         for db in &self.bootstrap.databases {
             validate_identifier("bootstrap.databases[].name", &db.name)?;
+            if RESERVED_DATABASE_NAMES.contains(&db.name.as_str()) {
+                return Err(format!(
+                    "bootstrap.databases[].name {:?} is reserved by Postgres",
+                    db.name
+                ));
+            }
+            if !seen_databases.insert(db.name.as_str()) {
+                return Err(format!(
+                    "bootstrap.databases[].name {:?} is declared twice",
+                    db.name
+                ));
+            }
             if let Some(owner) = &db.owner {
                 validate_identifier("bootstrap.databases[].owner", owner)?;
                 if !self.bootstrap.users.iter().any(|u| u.name == *owner) {
@@ -207,8 +264,25 @@ impl PostgresClusterSpec {
             }
         }
 
+        let mut seen_users = HashSet::new();
         for user in &self.bootstrap.users {
             validate_identifier("bootstrap.users[].name", &user.name)?;
+            // `postgres` exists; `replication` is the operator's streaming
+            // role; `superuser` would collide with the `<name>-superuser`
+            // Secret and inject the superuser's real password into a login
+            // role through the bootstrap SQL.
+            if RESERVED_USER_NAMES.contains(&user.name.as_str()) {
+                return Err(format!(
+                    "bootstrap.users[].name {:?} is reserved: it collides with an operator-managed role or Secret",
+                    user.name
+                ));
+            }
+            if !seen_users.insert(user.name.as_str()) {
+                return Err(format!(
+                    "bootstrap.users[].name {:?} is declared twice",
+                    user.name
+                ));
+            }
             for database in &user.databases {
                 validate_identifier("bootstrap.users[].databases[]", database)?;
             }
@@ -216,6 +290,45 @@ impl PostgresClusterSpec {
 
         Ok(())
     }
+}
+
+/// `metadata.name` rule: `^[a-z]([a-z0-9-]*[a-z0-9])?$` of at most
+/// [`MAX_CLUSTER_NAME_LEN`] characters. CR names may legally contain dots,
+/// but every name derived from one (Service, StatefulSet, pods) must stay a
+/// valid DNS label, so dots are rejected here.
+pub fn validate_cluster_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_CLUSTER_NAME_LEN
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !valid {
+        return Err(format!(
+            "metadata.name {name:?} must match ^[a-z]([a-z0-9-]*[a-z0-9])?$ and be \
+             at most {MAX_CLUSTER_NAME_LEN} characters, so every derived child name \
+             stays a valid DNS label"
+        ));
+    }
+    Ok(())
+}
+
+/// GUC name rule: `^[A-Za-z_][A-Za-z0-9_.]{0,62}$`. Dots are legal because
+/// extension settings are namespaced that way.
+fn validate_parameter_key(key: &str) -> Result<(), String> {
+    let valid = !key.is_empty()
+        && key.len() <= MAX_PARAMETER_KEY_LEN
+        && key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    if !valid {
+        return Err(format!(
+            "spec.parameters key {key:?} must match ^[A-Za-z_][A-Za-z0-9_.]{{0,62}}$"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_identifier(field: &str, value: &str) -> Result<(), String> {
@@ -239,8 +352,8 @@ fn default_replicas() -> u32 {
     1
 }
 
-fn default_postgres_version() -> String {
-    "17".to_string()
+fn default_postgres_version() -> PostgresVersion {
+    PostgresVersion::V17
 }
 
 fn default_storage_size() -> Quantity {
@@ -259,7 +372,8 @@ mod tests {
     fn empty_spec_gets_design_defaults() {
         let spec = spec_from("{}");
         assert_eq!(spec.replicas, 1);
-        assert_eq!(spec.postgres_version, "17");
+        assert_eq!(spec.postgres_version, PostgresVersion::V17);
+        assert_eq!(spec.postgres_version.as_str(), "17");
         assert_eq!(spec.image, None);
         assert_eq!(spec.storage.size, Quantity("10Gi".to_string()));
         assert_eq!(spec.storage.storage_class_name, None);
@@ -324,14 +438,175 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_unsupported_version() {
-        let mut spec = spec_from(r#"{"postgresVersion":"15"}"#);
+    fn postgres_version_is_a_closed_enum() {
+        // The enum is stricter than validate(): an unsupported major never
+        // reaches it.
+        let err = serde_json::from_str::<PostgresClusterSpec>(r#"{"postgresVersion":"15"}"#)
+            .expect_err("15 is outside the closed enum");
+        assert!(err.to_string().contains("unknown variant `15`"), "{err}");
+
         assert_eq!(
-            spec.validate(),
-            Err("spec.postgresVersion \"15\" must be one of 16, 17, 18".to_string())
+            spec_from(r#"{"postgresVersion":"16"}"#).postgres_version,
+            PostgresVersion::V16
         );
-        spec.postgres_version = "18".to_string();
-        assert_eq!(spec.validate(), Ok(()));
+        assert_eq!(
+            spec_from(r#"{"postgresVersion":"17"}"#)
+                .postgres_version
+                .as_str(),
+            "17"
+        );
+        assert_eq!(
+            spec_from("{}").postgres_version,
+            PostgresVersion::V17,
+            "the design default survives the enum"
+        );
+    }
+
+    #[test]
+    fn validate_requires_at_least_one_replica() {
+        assert_eq!(
+            spec_from(r#"{"replicas":0}"#).validate(),
+            Err("spec.replicas must be at least 1".to_string())
+        );
+        assert_eq!(spec_from(r#"{"replicas":1}"#).validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_reserved_bootstrap_names() {
+        for name in RESERVED_USER_NAMES {
+            let spec = spec_from(&format!(
+                r#"{{"bootstrap":{{"users":[{{"name":"{name}","privileges":"readonly"}}]}}}}"#
+            ));
+            assert!(
+                spec.validate()
+                    .unwrap_err()
+                    .contains("is reserved: it collides with an operator-managed role or Secret"),
+                "{name:?} must be rejected as a user"
+            );
+        }
+        for name in RESERVED_DATABASE_NAMES {
+            let spec = spec_from(&format!(
+                r#"{{"bootstrap":{{"databases":[{{"name":"{name}"}}]}}}}"#
+            ));
+            assert!(
+                spec.validate()
+                    .unwrap_err()
+                    .contains("is reserved by Postgres"),
+                "{name:?} must be rejected as a database"
+            );
+        }
+
+        let spec = spec_from(
+            r#"{"bootstrap":{"databases":[{"name":"orders","owner":"app"}],
+                "users":[{"name":"app","privileges":"readwrite"}]}}"#,
+        );
+        assert_eq!(spec.validate(), Ok(()), "the accept path stays open");
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_bootstrap_names() {
+        let spec = spec_from(
+            r#"{"bootstrap":{"users":[
+                {"name":"app","privileges":"readonly"},
+                {"name":"app","privileges":"readwrite"}]}}"#,
+        );
+        assert!(
+            spec.validate().unwrap_err().contains("is declared twice"),
+            "duplicate users must be rejected"
+        );
+
+        let spec =
+            spec_from(r#"{"bootstrap":{"databases":[{"name":"orders"},{"name":"orders"}]}}"#);
+        assert!(
+            spec.validate().unwrap_err().contains("is declared twice"),
+            "duplicate databases must be rejected"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_parameter_control_characters() {
+        // PG keeps the LAST occurrence of a key: a newline lets the value
+        // inject its own line and override an operator-owned setting.
+        for value in [
+            r#"\nhba_file = '/etc/evil/pg_hba.conf'"#,
+            r#"\rport = 9999"#,
+            r#"a\u0000b"#,
+        ] {
+            let spec = spec_from(&format!(r#"{{"parameters":{{"x":"{value}"}}}}"#));
+            assert!(
+                spec.validate()
+                    .unwrap_err()
+                    .contains("may not contain newline, carriage-return or NUL"),
+                "{value:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            spec_from(r#"{"parameters":{"work_mem":"64MB"}}"#).validate(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn validate_rejects_invalid_parameter_keys() {
+        for key in [
+            "",
+            "9work_mem",
+            "work mem",
+            "work-mem",
+            "work=mem",
+            &"k".repeat(64),
+        ] {
+            let spec = spec_from(&format!(r#"{{"parameters":{{"{key}":"1"}}}}"#));
+            assert!(
+                spec.validate()
+                    .unwrap_err()
+                    .contains("must match ^[A-Za-z_][A-Za-z0-9_.]{0,62}$"),
+                "{key:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            spec_from(r#"{"parameters":{"my_extension.setting":"on"}}"#).validate(),
+            Ok(()),
+            "namespaced GUC names are legal"
+        );
+    }
+
+    #[test]
+    fn validate_cluster_name_accepts_labels_within_the_derived_name_cap() {
+        for name in [
+            "a",
+            "orders",
+            "orders2",
+            "or-ders",
+            &"o".repeat(MAX_CLUSTER_NAME_LEN),
+        ] {
+            assert_eq!(
+                validate_cluster_name(name),
+                Ok(()),
+                "{name:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_cluster_name_rejects_names_that_break_derived_child_names() {
+        for name in [
+            "",
+            "1orders",
+            "Orders",
+            "orders_app",
+            "orders.app",
+            "-orders",
+            "orders-",
+            &"o".repeat(MAX_CLUSTER_NAME_LEN + 1),
+        ] {
+            assert!(
+                validate_cluster_name(name)
+                    .unwrap_err()
+                    .contains("must match ^[a-z]([a-z0-9-]*[a-z0-9])?$"),
+                "{name:?} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -344,6 +619,14 @@ mod tests {
                     "spec.parameters may not override operator-owned key {key:?}"
                 )),
                 "{key} must be protected"
+            );
+        }
+        // GUC names are case-insensitive: mixed case must not bypass the guard.
+        for key in ["PORT", "Port", "HBA_File", "Listen_Addresses"] {
+            let spec = spec_from(&format!(r#"{{"parameters":{{"{key}":"1"}}}}"#));
+            assert!(
+                spec.validate().is_err(),
+                "{key} must not bypass the owned-key guard"
             );
         }
         assert_eq!(
@@ -442,6 +725,22 @@ mod tests {
             schema["openAPIV3Schema"]["properties"]["spec"]["properties"]["bootstrap"]
                 ["properties"]["users"]["items"]["properties"]["privileges"]["enum"],
             serde_json::json!(["readonly", "readwrite"])
+        );
+        assert_eq!(
+            schema["openAPIV3Schema"]["properties"]["spec"]["properties"]["postgresVersion"]
+                ["enum"],
+            serde_json::json!(["16", "17", "18"]),
+            "postgresVersion is closed at admission"
+        );
+        assert_eq!(
+            schema["openAPIV3Schema"]["properties"]["spec"]["properties"]["postgresVersion"]
+                ["default"],
+            serde_json::json!("17")
+        );
+        assert_eq!(
+            schema["openAPIV3Schema"]["properties"]["spec"]["properties"]["replicas"]["minimum"],
+            serde_json::json!(1.0),
+            "replicas: 0 never reaches the reconciler"
         );
         assert_eq!(
             schema["openAPIV3Schema"]["properties"]["spec"]["properties"]["storage"]["properties"]

@@ -8,8 +8,8 @@ use k8s_openapi::{
         core::v1::{
             ConfigMapVolumeSource, Container, ContainerPort, EmptyDirVolumeSource, EnvVar,
             EnvVarSource, ExecAction, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-            PodSecurityContext, PodSpec, PodTemplateSpec, Probe, SecretKeySelector, Volume,
-            VolumeMount, VolumeResourceRequirements,
+            PodSecurityContext, PodSpec, PodTemplateSpec, Probe, SeccompProfile, SecretKeySelector,
+            Volume, VolumeMount, VolumeResourceRequirements,
         },
     },
     apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta},
@@ -63,7 +63,7 @@ pub const DEFAULT_EXPORTER_IMAGE: &str = "quay.io/prometheuscommunity/postgres-e
 pub fn postgres_image(spec: &PostgresClusterSpec) -> String {
     spec.image
         .clone()
-        .unwrap_or_else(|| format!("postgres:{}", spec.postgres_version))
+        .unwrap_or_else(|| format!("postgres:{}", spec.postgres_version.as_str()))
 }
 
 /// The `<name>` StatefulSet, per the design's mechanism section.
@@ -105,8 +105,17 @@ fn pod_template(cluster: &PostgresCluster, image: &str) -> PodTemplateSpec {
             ..Default::default()
         }),
         spec: Some(PodSpec {
+            // The postgres pods never talk to the API server.
+            automount_service_account_token: Some(false),
             security_context: Some(PodSecurityContext {
                 fs_group: Some(POSTGRES_GID),
+                seccomp_profile: Some(SeccompProfile {
+                    type_: "RuntimeDefault".to_string(),
+                    ..Default::default()
+                }),
+                // No runAsNonRoot and no capability drops: the official
+                // entrypoint starts as root to chown PGDATA and needs the
+                // setuid-family caps for its own privilege drop.
                 ..Default::default()
             }),
             init_containers: Some(vec![init_container(cluster, image)]),
@@ -299,6 +308,12 @@ pub fn bootstrap_sql(bootstrap: &BootstrapSpec) -> String {
 /// The init container's script. It branches on the pod ordinal, so one
 /// container definition covers primary and replicas. `$HOSTNAME` is unset in
 /// the image's dash, hence the `hostname` call.
+///
+/// A successful `pg_basebackup -R` always ends with `standby.signal` present,
+/// so on a replica an uninitialised `$PGDATA` without that marker is a clone
+/// that died part-way: it must be discarded before retrying, or every later
+/// attempt fails on the non-empty directory. Ordinal 0 never deletes: its
+/// `PGDATA` check above only ever skips a real primary.
 fn init_script(sql: &str, primary: &str) -> String {
     format!(
         r#"set -eu
@@ -316,6 +331,11 @@ if [ "$ordinal" = "0" ]; then
 {sql}EOSQL
   echo "bootstrap SQL written for the primary"
 else
+  if [ ! -f "$PGDATA/standby.signal" ]; then
+    echo "discarding an incomplete clone"
+    rm -rf "$PGDATA"
+    mkdir -p "$PGDATA"
+  fi
   PGPASSWORD="$REPLICATION_PASSWORD" pg_basebackup -R -D "$PGDATA" -U {REPLICATION_USER} -h {primary} -P
 fi
 "#
@@ -501,6 +521,51 @@ mod tests {
     }
 
     #[test]
+    fn pod_template_is_hardened_without_breaking_the_official_entrypoint() {
+        let pod = pod_spec(&crate::fixtures::cluster());
+        assert_eq!(pod.automount_service_account_token, Some(false));
+        // Asserted on the serialized form too: a field nested in the wrong
+        // object is dropped by the API server without failing apply.
+        let json = serde_json::to_value(&pod).expect("a serializable pod spec");
+        assert_eq!(
+            json["automountServiceAccountToken"],
+            serde_json::json!(false),
+            "{json}"
+        );
+        assert_eq!(
+            json["securityContext"]["seccompProfile"]["type"],
+            serde_json::json!("RuntimeDefault"),
+            "{json}"
+        );
+        let security = pod.security_context.expect("pod security context");
+        assert_eq!(
+            security.seccomp_profile.expect("seccomp").type_,
+            "RuntimeDefault"
+        );
+        // The entrypoint starts as root to chown PGDATA and drops privileges
+        // itself, so neither of these may be set.
+        assert_eq!(security.run_as_non_root, None);
+        let init = pod
+            .init_containers
+            .expect("an init container")
+            .into_iter()
+            .next()
+            .expect("one init container");
+        let containers = vec![
+            init,
+            named_container(&crate::fixtures::cluster(), CONTAINER_NAME),
+        ];
+        for container in containers {
+            let context = container.security_context.unwrap_or_default();
+            assert_eq!(
+                context.capabilities, None,
+                "{} needs its default caps",
+                container.name
+            );
+        }
+    }
+
+    #[test]
     fn postgres_container_only_overrides_args() {
         let container = named_container(&crate::fixtures::cluster(), CONTAINER_NAME);
         assert_eq!(container.command, None);
@@ -614,7 +679,7 @@ mod tests {
                 .as_ref()
                 .expect("secret")
                 .name,
-            "orders-orders_app"
+            "orders-orders-app"
         );
     }
 
@@ -754,9 +819,43 @@ GRANT pg_read_all_data TO "reporting";
 EOSQL
   echo "bootstrap SQL written for the primary"
 else
+  if [ ! -f "$PGDATA/standby.signal" ]; then
+    echo "discarding an incomplete clone"
+    rm -rf "$PGDATA"
+    mkdir -p "$PGDATA"
+  fi
   PGPASSWORD="$REPLICATION_PASSWORD" pg_basebackup -R -D "$PGDATA" -U replication -h orders-0.orders-headless.shop.svc -P
 fi
 "#
+        );
+    }
+
+    #[test]
+    fn the_replica_branch_resets_an_incomplete_clone_and_the_primary_never_deletes() {
+        let script = init_args(&crate::fixtures::cluster());
+        let (primary_branch, replica_branch) = script.split_once("\nelse\n").expect("ordinal else");
+        assert!(
+            !primary_branch.contains("rm -rf"),
+            "the primary must never delete PGDATA: {primary_branch}"
+        );
+        assert!(
+            replica_branch.contains("! -f \"$PGDATA/standby.signal\""),
+            "a missing standby.signal marks the failed clone: {replica_branch}"
+        );
+        assert!(
+            replica_branch.contains("rm -rf \"$PGDATA\""),
+            "{replica_branch}"
+        );
+        assert!(
+            replica_branch.contains("mkdir -p \"$PGDATA\""),
+            "{replica_branch}"
+        );
+        assert!(
+            replica_branch
+                .find("rm -rf \"$PGDATA\"")
+                .expect("the reset")
+                < replica_branch.find("pg_basebackup").expect("the clone"),
+            "the reset must precede the clone"
         );
     }
 

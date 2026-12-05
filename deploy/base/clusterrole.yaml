@@ -31,7 +31,3 @@ rules:
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     verbs: ["get"]
-  # Recorder events for the clusters it manages.
-  - apiGroups: [""]
-    resources: ["events"]
-    verbs: ["create", "patch"]

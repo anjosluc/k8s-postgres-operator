@@ -56,19 +56,35 @@ spec:
 
 | field | type | default | notes |
 |---|---|---|---|
-| `replicas` | u32 | 1 | total pods (primary + replicas) |
-| `postgresVersion` | string | `"17"` | one of `16`, `17`, `18` |
+| `replicas` | u32 | 1 | total pods (primary + replicas); **min 1** — CRD `minimum` + `validate()` |
+| `postgresVersion` | enum | `"17"` | `16` \| `17` \| `18`, a Rust enum so an unsupported major is refused by serde and the CRD `enum`, never by a runtime check |
 | `image` | string? | `postgres:<postgresVersion>` | full image override |
 | `storage.size` | Quantity | `10Gi` | per-pod PVC |
 | `storage.storageClassName` | string? | — | omit -> default SC |
 | `resources` | ResourceRequirements? | — | postgres container |
-| `parameters` | map<string,string> | {} | extra postgresql.conf settings; may NOT override operator-owned keys (reject in `validate()`) |
-| `bootstrap.databases[]` | {name, owner} | [] | applied on first primary boot only |
-| `bootstrap.users[]` | {name, databases[], privileges: readonly\|readwrite} | [] | LOGIN role + generated password |
+| `parameters` | map<string,string> | {} | extra postgresql.conf settings; key must match `^[A-Za-z_][A-Za-z0-9_.]{0,62}$`, value may not contain `\n`, `\r` or NUL; may NOT override operator-owned keys (reject in `validate()`) |
+| `bootstrap.databases[]` | {name, owner} | [] | applied on first primary boot only; `postgres`/`template0`/`template1` and duplicates rejected |
+| `bootstrap.users[]` | {name, databases[], privileges: readonly\|readwrite} | [] | LOGIN role + generated password; `postgres`/`replication`/`superuser` and duplicates rejected |
 | `metrics.enabled` | bool | false | exporter sidecar + Service |
 
 Reuse `k8s_openapi` `Quantity` and
 `k8s_openapi::api::core::v1::ResourceRequirements` (free serde + schema).
+
+### metadata.name
+
+`validate_cluster_name` (called from reconcile next to `spec.validate()`, into
+the same `InvalidSpec` condition) requires `^[a-z]([a-z0-9-]*[a-z0-9])?$` and at
+most 54 characters:
+
+- A CR name may legally contain dots, but every name derived from one
+  (`<name>-headless`, `<name>-0.<name>-headless`, pods) must stay a valid DNS
+  label, so dots are rejected rather than discovered as a broken Service.
+- The 54 bound is `63 - len("-headless")`, the binding suffix, so the longest
+  derived label fits DNS-1123's 63-character cap.
+
+Names are validated in the reconciler, not by a CRD pattern: the CRD schema
+cannot select on `metadata`, and the operator must survive a cluster created
+while an older CRD was installed.
 
 ### status
 
@@ -93,7 +109,13 @@ All carry ownerReferences -> the CR, and labels:
 2. **Secret `<name>-replication`** — `username: replication`, generated password.
 3. **Secret `<name>-<user>`** per bootstrap user — `username`, `password`,
    `host: <name>` (the primary Service), `port: "5432"`, `database` (first of
-   the user's databases).
+   the user's databases). `_` in the user name is written `-`: a Kubernetes
+   object name is a DNS subdomain and cannot carry `_`, while a Postgres
+   identifier can. The mapping is bijective because the PG identifier charset
+   excludes `-` and rejects a leading or trailing `-`, and `validate()` refuses
+   the reserved names so no sanitized user can collide with `<name>-superuser`
+   or `<name>-replication`. The `username` key and the SQL role keep the real
+   identifier with its underscores — only the object name is sanitized.
 4. **ConfigMap `<name>-config`** — `postgresql.conf`, `pg_hba.conf` (rendered
    by `pgconfig.rs`).
 5. **StatefulSet `<name>`** — mechanism below.
@@ -116,7 +138,13 @@ All carry ownerReferences -> the CR, and labels:
     env (`$REPLICATION_PASSWORD`, `$<USER>_PASSWORD`) — generated passwords
     are alphanumeric only, safe inside single-quoted SQL literals.
   - ordinal > 0 -> `pg_basebackup -R -D $PGDATA` connecting to
-    `host=<name>-0.<name>-headless.<ns>.svc user=replication`.
+    `host=<name>-0.<name>-headless.<ns>.svc user=replication`, but only after
+    discarding a `$PGDATA` with no `standby.signal`. A successful
+    `pg_basebackup -R` always leaves that marker, so its absence means a clone
+    that died part-way; `pg_basebackup` refuses a non-empty directory, so
+    without the `rm -rf` + `mkdir -p` reset that replica can never recover.
+    Ordinal 0 never deletes — its `PG_VERSION` guard above only ever skips a
+    real primary's own data.
 - **postgres container** — keep the official image entrypoint (override
   `args`, NOT `command`): `["-c",
   "config_file=/etc/postgres-operator/postgresql.conf"]`; `POSTGRES_PASSWORD`
@@ -136,21 +164,54 @@ All carry ownerReferences -> the CR, and labels:
   phase over the unix socket), `host replication replication all
   scram-sha-256`, `host all all all scram-sha-256`.
 - `primary_conninfo` is written by `pg_basebackup -R` into PGDATA's
-  `postgresql.auto.conf` — no operator management needed.
+  `postgresql.auto.conf` — no operator management needed. That file also holds
+  the **plaintext replication password** (mode `0600`, on the data volume):
+  rotating `<name>-replication` means re-cloning every replica, which v1 does
+  not automate.
+- **Pod hardening**: `automountServiceAccountToken: false` (the postgres pods
+  never talk to the API server) and pod `seccompProfile: RuntimeDefault`. No
+  `runAsNonRoot` and no capability drops: the official entrypoint starts as
+  root to chown `PGDATA` and needs the setuid-family capabilities for its own
+  privilege drop, so both would break the container the design deliberately
+  reuses.
 - **metrics sidecar** (`metrics.enabled`): postgres_exporter
   (`quay.io/prometheuscommunity/postgres-exporter`, pin a recent tag),
   `DATA_SOURCE_NAME` from the superuser secret, port 9187.
-- Bootstrap spec changes after first init have no effect (initdb.d runs only
-  on empty PGDATA) — documented limitation.
+- Bootstrap spec changes after first init do not touch the database: `initdb.d`
+  runs only on empty PGDATA, so roles and databases never change and are never
+  dropped. Secrets are the exception — they *do* track the spec forward, because
+  `ensure_secrets` creates any missing one: add a user and its Secret appears
+  with a fresh password while the role behind it is never created, so the Secret
+  authenticates nothing; remove a user and its Secret stays, and the live role
+  keeps working with its original password. Documented limitation, and the
+  reason a credential audit cannot read `bootstrap` as the role list.
 
 ## Reconcile (wave 2) — idempotent
 
-1. `spec.validate()`.
+1. `validate_cluster_name(metadata.name)` then `spec.validate()`; either failure
+   writes the `InvalidSpec` condition and stops before any child is touched, so
+   a rejected cluster never leaves half-created Secrets behind.
+   - `parameters`: keys are matched case-insensitively against the owned keys and
+     values are rejected for `\n`, `\r` and NUL. Postgres folds GUC names and
+     keeps the **last** occurrence, so `PORT` or a value carrying a newline
+     would otherwise append its own override of `hba_file` or `port` to the
+     rendered `postgresql.conf`.
+   - reserved and duplicate bootstrap names: a `CREATE ROLE`/`CREATE DATABASE`
+     that fails inside `initdb.d` is replayed once and then lost with
+     `ON_ERROR_STOP` — permanent and invisible on every later restart — so a
+     collision is rejected at admission instead. `superuser` as a user name
+     would additionally collide with the `<name>-superuser` Secret and inject
+     the real superuser password into a login role.
+
 2. Ensure Secrets (create if missing; never regenerate existing passwords).
 3. Ensure ConfigMap (re-render; update on drift).
 4. Ensure StatefulSet (create; template updates roll normally;
    `volumeClaimTemplates` are immutable — storage resize requires
-   delete+recreate, document in README).
+   delete+recreate, document in README). Mapped to the `StorageImmutable`
+   condition only when the API server names `volumeClaimTemplates` **and** the
+   rejection is a verdict: `422` must also say `immutable`, since a webhook
+   denial or another validation error naming that field is a real failure that
+   must keep retrying, not a terminal hint; a `403` needs only the field name.
 5. Ensure Services (headless, primary, metrics).
 6. Patch pod labels (`role=primary` on `<name>-0`, `role=replica` on the rest).
 7. Patch status via SSA: `currentPrimary: <name>-0`, `readyReplicas` from the

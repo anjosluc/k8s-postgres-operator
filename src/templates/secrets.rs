@@ -170,7 +170,7 @@ mod tests {
             privileges: UserPrivileges::ReadWrite,
         };
         let secret = user_secret(&cluster, &user, "app-pw");
-        assert_eq!(secret.metadata, expected_metadata("orders-orders_app"));
+        assert_eq!(secret.metadata, expected_metadata("orders-orders-app"));
         assert_eq!(
             secret.string_data,
             Some(BTreeMap::from([

@@ -115,14 +115,19 @@
                   },
                   "postgresVersion": {
                     "default": "17",
-                    "description": "Major version, one of [`SUPPORTED_POSTGRES_VERSIONS`].",
+                    "description": "Major version, one of [`PostgresVersion`].",
+                    "enum": [
+                      "16",
+                      "17",
+                      "18"
+                    ],
                     "type": "string"
                   },
                   "replicas": {
                     "default": 1,
                     "description": "Total pods: primary (ordinal 0) plus replicas.",
                     "format": "uint32",
-                    "minimum": 0.0,
+                    "minimum": 1.0,
                     "type": "integer"
                   },
                   "resources": {

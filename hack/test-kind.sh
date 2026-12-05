@@ -351,7 +351,8 @@ assert_cluster() {
 # in the pod: a trust-any local hba line would hide a broken scram setup.
 assert_user_writes() {
   local name="$1" primary="$2" user="orders_app"
-  local secret="$name-$user" sql password
+  # The Secret name sanitizes `_` to `-`; the PostgreSQL role keeps the underscore.
+  local secret="$name-${user//_/-}" sql password
 
   local encoded
   encoded="$(kubectl -n "$NAMESPACE" get secret "$secret" \

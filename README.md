@@ -25,13 +25,20 @@ production:
 - **No CRD conversion webhooks** (one stored version, `v1alpha1`) and **no
   operator leader election** — the Deployment is single-replica.
 
-Two more limits that follow from the mechanism:
+Three more limits that follow from the mechanism:
 
-- `spec.bootstrap` runs only while `PGDATA` is empty (`initdb.d` semantics).
-  Editing databases or users afterwards changes nothing on the running cluster.
+- `spec.bootstrap` creates roles and databases only while `PGDATA` is empty
+  (`initdb.d` semantics), and never alters or drops one that exists. Adding a
+  user later *does* create its Secret, but never the role behind it, so that
+  Secret authenticates nothing; removing a user leaves its Secret in place and
+  the live role keeps working with its old password. Settle `bootstrap` before
+  the first boot, or expect a new cluster.
 - `volumeClaimTemplates` are immutable, so growing `spec.storage.size` on a live
   cluster requires deleting and recreating the StatefulSet (or expanding the
   PVCs directly if the StorageClass supports it).
+- `pg_basebackup -R` writes the replication password in plaintext into each
+  replica's `postgresql.auto.conf` (mode `0600`, the data volume). Rotating that
+  password means re-cloning every replica, not editing the Secret.
 
 ## Quickstart
 
@@ -59,7 +66,8 @@ kubectl apply -f examples/cluster-ha.yaml
 kubectl -n demo wait --for=condition=Ready pgc/ha --timeout=420s
 kubectl -n demo get pgc ha -o jsonpath='{.status}{"\n"}'
 
-# The generated credentials live in a Secret named <cluster>-<user>.
+# The generated credentials live in a Secret named <cluster>-<user>, with `_` in
+# the user name written as `-`: the user `orders_app` is in `ha-orders-app`.
 PASS=$(kubectl -n demo get secret ha-orders-app -o jsonpath='{.data.password}' | base64 -d)
 kubectl -n demo port-forward svc/ha 5432:5432 &
 psql "host=127.0.0.1 port=5432 user=orders_app dbname=orders password=$PASS"
@@ -102,31 +110,48 @@ spec:
     enabled: true
 ```
 
-Short name `pgc`. `replicas` counts pods, primary included. `parameters` are
-extra `postgresql.conf` settings, written verbatim, and may not override the
-keys the operator owns (`listen_addresses`, `port`, `hba_file`, `wal_level`,
-`max_wal_senders`, `hot_standby`) — the CR is rejected if you try.
-`privileges` is `readonly` (`pg_read_all_data`) or `readwrite` (full rights on
-`public`). Status carries `currentPrimary`, `readyReplicas` and a `Ready`
-condition that is true only when every replica is ready.
+Short name `pgc`. `metadata.name` must match `^[a-z]([a-z0-9-]*[a-z0-9])?$` and
+be at most 54 characters, so every name derived from it stays a valid DNS label
+— a CR name may legally contain dots, so the operator rejects them here rather
+than letting the derived Service fail. `replicas` counts pods, primary included,
+and must be at least 1. `postgresVersion` is a closed set (`16`, `17`, `18`;
+default `17`) — an unsupported major is refused at `kubectl apply`, not at the
+first reconcile. `parameters` are extra `postgresql.conf` settings, written
+verbatim: a key must match `^[A-Za-z_][A-Za-z0-9_.]{0,62}$`, a value may not
+contain a newline, and neither may override a key the operator owns
+(`listen_addresses`, `port`, `hba_file`, `wal_level`, `max_wal_senders`,
+`hot_standby`). The owned-key comparison is case-insensitive and values are
+checked for control characters because Postgres treats GUC names
+case-insensitively and keeps the **last** occurrence of a key, so `PORT` or an
+embedded newline would otherwise win. `bootstrap` rejects the reserved roles
+`postgres`, `replication` and `superuser`, the reserved databases `postgres`,
+`template0` and `template1`, and any name declared twice. `privileges` is
+`readonly` (`pg_read_all_data`) or `readwrite` (full rights on `public`). Status
+carries `currentPrimary`, `readyReplicas` and a `Ready` condition that is true
+only when every replica is ready.
 
 ## How it works
 
 One reconcile loop per `PostgresCluster`, idempotent, in this order:
 
-1. Validate the spec (supported version, no operator-owned parameters, database
-   owners declared, Postgres identifiers).
+1. Validate `metadata.name` and the spec (name pattern and length, replica
+   count, parameter keys and values, operator-owned parameters, database owners
+   declared, reserved and duplicate bootstrap names, Postgres identifiers).
 2. Ensure the Secrets: `<name>-superuser`, `<name>-replication`, and
-   `<name>-<user>` per bootstrap user. Passwords are generated once and never
-   regenerated, so a lost Secret copy means a new cluster, not a rotated one.
+   `<name>-<user>` per bootstrap user, with `_` in the user name written as `-`.
+   Passwords are generated once and never regenerated, so a lost Secret copy
+   means a new cluster, not a rotated one.
 3. Ensure the `<name>-config` ConfigMap: rendered `postgresql.conf` and
    `pg_hba.conf`.
 4. Ensure the StatefulSet `<name>`. An init container branches on the pod
    ordinal parsed from `$HOSTNAME`: already-initialized data wins, ordinal 0
    writes the bootstrap SQL for `initdb.d`, and any other ordinal runs
-   `pg_basebackup -R` against the primary through the headless Service. The
-   postgres container keeps the official image's entrypoint and only appends
-   `-c config_file=...`.
+   `pg_basebackup -R` against the primary through the headless Service — after
+   discarding a `PGDATA` that carries no `standby.signal`, the marker a
+   completed clone leaves. Without that reset a clone killed part-way would
+   fail every later retry on the non-empty directory. Ordinal 0 never deletes.
+   The postgres container keeps the official image's entrypoint and only
+   appends `-c config_file=...`.
 5. Ensure the Services: `<name>-headless` (governing, all pods), `<name>` (the
    primary: it selects `postgres.gympass.com/role: primary`), and
    `<name>-metrics` when `metrics.enabled`.

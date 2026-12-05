@@ -24,7 +24,9 @@ use kube::{
     runtime::{controller::Action, watcher::Config as WatcherConfig, Controller},
     Client, Resource, ResourceExt,
 };
-use postgres_operator::api::{PostgresCluster, PostgresClusterSpec, PostgresClusterStatus};
+use postgres_operator::api::{
+    validate_cluster_name, PostgresCluster, PostgresClusterSpec, PostgresClusterStatus,
+};
 use postgres_operator::templates::{self, labels, secrets::generate_password};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::json;
@@ -120,10 +122,17 @@ fn desired_services(metrics_enabled: bool) -> Vec<ServiceKind> {
 
 /// Maps the API server's rejection of a `volumeClaimTemplates` change onto
 /// [`FailureReason::StorageImmutable`]; any other apply failure retries.
+///
+/// 422 alone is too broad — a webhook rejection or an admission timeout also
+/// carries the field name — so it must also state the immutability. A 403
+/// from the API server is not a validation verdict, so it only needs the
+/// field name.
 fn is_storage_immutable(err: &kube::Error) -> bool {
     matches!(err, kube::Error::Api(status)
-        if matches!(status.code, 403 | 422)
-            && status.message.contains("volumeClaimTemplates"))
+        if (status.code == 403 && status.message.contains("volumeClaimTemplates"))
+            || (status.code == 422
+                && status.message.contains("volumeClaimTemplates")
+                && status.message.contains("immutable")))
 }
 
 /// kube 5.2 moved these predicates onto `kube_core::Status`.
@@ -229,7 +238,8 @@ async fn reconcile_inner(obj: &PostgresCluster, client: &Client) -> Result<Actio
     let mut failure: Option<Failure> = None;
     let mut observed_ready: Option<u32> = None;
 
-    if let Err(message) = obj.spec.validate() {
+    let check = validate_cluster_name(&obj.name_unchecked()).and_then(|()| obj.spec.validate());
+    if let Err(message) = check {
         warn!(%message, "spec rejected; no children were created");
         failure = Some(Failure {
             reason: FailureReason::InvalidSpec,
@@ -554,11 +564,11 @@ mod tests {
                 observed: Some(1),
                 failure: Some(Failure {
                     reason: FailureReason::InvalidSpec,
-                    message: "spec.postgresVersion \"15\" must be one of 16, 17, 18".to_string(),
+                    message: "spec.replicas must be at least 1".to_string(),
                 }),
                 want_status: "False",
                 want_reason: "InvalidSpec",
-                want_message: "spec.postgresVersion \"15\" must be one of 16, 17, 18",
+                want_message: "spec.replicas must be at least 1",
             },
             Case {
                 name: "storage resize reported verbatim",
@@ -675,19 +685,35 @@ mod tests {
                 ..Default::default()
             }))
         };
-        let cases: [(&str, kube::Error, bool); 6] = [
+        let cases: [(&str, kube::Error, bool); 8] = [
             (
-                "422 naming volumeClaimTemplates",
+                "422 naming an immutable volumeClaimTemplates field",
                 api_error(
                     422,
-                    r#"statefulset.apps "orders" is invalid: spec.volumeClaimTemplates: Forbidden: updates to statefulset spec for fields other than 'replicas', 'template', 'updateStrategy' are forbidden"#,
+                    r#"statefulset.apps "orders" is invalid: spec.volumeClaimTemplates[0].spec.resources.requests.storage: Invalid value: "20Gi": field is immutable"#,
                 ),
                 true,
             ),
             (
                 "403 naming volumeClaimTemplates",
-                api_error(403, "spec.volumeClaimTemplates: Forbidden: immutable"),
+                api_error(403, "spec.volumeClaimTemplates: Forbidden"),
                 true,
+            ),
+            (
+                "422 naming volumeClaimTemplates without a verdict",
+                api_error(
+                    422,
+                    "admission webhook denied the request: spec.volumeClaimTemplates must not use the default storage class",
+                ),
+                false,
+            ),
+            (
+                "422 about another immutable field",
+                api_error(
+                    422,
+                    "statefulset.apps \"orders\" is invalid: spec.selector: Invalid value: field is immutable",
+                ),
+                false,
             ),
             (
                 "422 about another field",
