@@ -1,0 +1,24 @@
+# Primary plus two streaming replicas, with the exporter sidecar. Used by
+# hack/test-kind.sh, which expects this name and namespace.
+apiVersion: postgres.gympass.com/v1alpha1
+kind: PostgresCluster
+metadata:
+  name: ha
+  namespace: demo
+spec:
+  replicas: 3
+  postgresVersion: "17"
+  storage:
+    size: 1Gi
+  parameters:
+    max_connections: "200"
+  bootstrap:
+    databases:
+      - name: orders
+        owner: orders_app
+    users:
+      - name: orders_app
+        databases: [orders]
+        privileges: readwrite
+  metrics:
+    enabled: true

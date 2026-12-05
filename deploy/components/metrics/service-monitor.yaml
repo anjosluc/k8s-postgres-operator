@@ -1,0 +1,22 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  # Matches namespaceSelector below. An overlay that relocates the operator
+  # must update both, or set `namespace:` on itself to rewrite this one.
+  name: postgres-operator
+  namespace: postgres-operator
+  labels:
+    app.kubernetes.io/name: postgres-operator
+    app.kubernetes.io/component: operator
+spec:
+  namespaceSelector:
+    matchNames:
+      - postgres-operator
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres-operator
+      app.kubernetes.io/component: operator
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s

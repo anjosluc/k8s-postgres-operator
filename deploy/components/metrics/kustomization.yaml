@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Optional: adds Prometheus scraping for the operator's /metrics endpoint.
+# Kept out of the base and the operator overlay so neither requires the
+# ServiceMonitor CRD to render or apply. Enable with, in deploy/operator:
+#
+#   components:
+#     - ../components/metrics
+resources:
+  - service-monitor.yaml

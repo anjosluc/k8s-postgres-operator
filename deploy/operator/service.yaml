@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-operator
+  labels:
+    app.kubernetes.io/name: postgres-operator
+    app.kubernetes.io/component: operator
+spec:
+  # component: operator keeps this off the selector used by cluster child
+  # resources, which share app.kubernetes.io/name.
+  selector:
+    app.kubernetes.io/name: postgres-operator
+    app.kubernetes.io/component: operator
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

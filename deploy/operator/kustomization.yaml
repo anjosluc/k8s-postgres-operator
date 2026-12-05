@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The operator control plane: RBAC + CRD from the base, plus the Deployment and
+# its metrics Service. Prometheus scraping is opt-in and lives in
+# ../components/metrics, so this overlay never needs the ServiceMonitor CRD.
+namespace: postgres-operator
+
+resources:
+  - ../base
+  - deployment.yaml
+  - service.yaml
+
+# CI and `kind load docker-image` use this tag; override with
+# `kustomize edit set image postgres-operator=<registry>/<name>:<tag>`.
+images:
+  - name: postgres-operator
+    newName: postgres-operator
+    newTag: dev

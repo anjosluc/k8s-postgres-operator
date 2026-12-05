@@ -1,0 +1,8 @@
+# Build context: the image only needs the manifests and the sources.
+/target
+.git
+.gitignore
+.github
+deploy
+hack
+*.md

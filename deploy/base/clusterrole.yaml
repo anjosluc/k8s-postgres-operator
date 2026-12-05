@@ -1,0 +1,32 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: postgres-operator
+  labels:
+    app.kubernetes.io/name: postgres-operator
+    app.kubernetes.io/component: operator
+rules:
+  # The reconciled resource, plus its status subresource: the reconciler writes
+  # status with SSA, which the API server authorises separately from the object.
+  - apiGroups: ["postgres.gympass.com"]
+    resources: ["postgresclusters"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["postgres.gympass.com"]
+    resources: ["postgresclusters/status"]
+    verbs: ["get", "update", "patch"]
+  # Child resources the operator converges for every cluster, in all namespaces.
+  - apiGroups: [""]
+    resources: ["secrets", "configmaps", "services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Pods are read to compute readyReplicas and patched to carry the role label
+  # the primary Service selects on. Never created or deleted: the StatefulSet does.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "patch"]
+  # Recorder events for the clusters it manages.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]

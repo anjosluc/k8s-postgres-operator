@@ -1,0 +1,22 @@
+# Minimal cluster: one pod, which is always the primary. Used by
+# hack/test-kind.sh, which expects this name and namespace.
+apiVersion: postgres.gympass.com/v1alpha1
+kind: PostgresCluster
+metadata:
+  name: single
+  namespace: demo
+spec:
+  replicas: 1
+  postgresVersion: "17"
+  storage:
+    size: 1Gi
+  bootstrap:
+    databases:
+      - name: orders
+        owner: orders_app
+    users:
+      - name: orders_app
+        databases: [orders]
+        privileges: readwrite
+  metrics:
+    enabled: false
