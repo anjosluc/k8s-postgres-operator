@@ -185,17 +185,21 @@ create_cluster() {
   if kind get clusters 2>/dev/null | grep -Fxq "$CLUSTER_NAME"; then
     die "cluster $CLUSTER_NAME already exists; delete it or set CLUSTER_NAME"
   fi
+  # Create straight into the private kubeconfig: `kind create` otherwise
+  # sets its context in the ambient one, leaving the user's current-context
+  # pointing at a dead cluster after cleanup.
+  KIND_KUBECONFIG="$(mktemp -t pgop-e2e-kubeconfig)"
   if [[ -n "$KIND_CONFIG" ]]; then
-    kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG" --wait 120s
+    kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG" --wait 120s \
+      --kubeconfig "$KIND_KUBECONFIG"
   else
-    kind create cluster --name "$CLUSTER_NAME" --wait 120s
+    kind create cluster --name "$CLUSTER_NAME" --wait 120s \
+      --kubeconfig "$KIND_KUBECONFIG"
   fi
   CLUSTER_CREATED="$CLUSTER_NAME"
 
   # Work from a private kubeconfig so no kubectl call can reach a real cluster,
   # whatever the ambient context says.
-  KIND_KUBECONFIG="$(mktemp -t pgop-e2e-kubeconfig)"
-  kind get kubeconfig --name "$CLUSTER_NAME" >"$KIND_KUBECONFIG"
   export KUBECONFIG="$KIND_KUBECONFIG"
 }
 
