@@ -119,7 +119,7 @@ mod tests {
                     "postgres-operator".to_string(),
                 ),
                 (
-                    "postgres.gympass.com/cluster".to_string(),
+                    "postgres.example.com/cluster".to_string(),
                     "orders".to_string(),
                 ),
             ])),

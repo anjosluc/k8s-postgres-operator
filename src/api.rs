@@ -33,7 +33,7 @@ const MAX_PARAMETER_KEY_LEN: usize = 63;
 /// A PostgreSQL cluster: one fixed primary (pod 0) plus streaming replicas.
 #[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[kube(
-    group = "postgres.gympass.com",
+    group = "postgres.example.com",
     version = "v1alpha1",
     kind = "PostgresCluster",
     plural = "postgresclusters",
@@ -722,12 +722,12 @@ mod tests {
         let crd = PostgresCluster::crd();
         assert_eq!(
             PostgresCluster::crd_name(),
-            "postgresclusters.postgres.gympass.com"
+            "postgresclusters.postgres.example.com"
         );
         assert_eq!(PostgresCluster::shortnames(), ["pgc"]);
 
         let spec = &crd.spec;
-        assert_eq!(spec.group, "postgres.gympass.com");
+        assert_eq!(spec.group, "postgres.example.com");
         assert_eq!(spec.names.kind, "PostgresCluster");
         assert_eq!(spec.names.plural, "postgresclusters");
         assert_eq!(

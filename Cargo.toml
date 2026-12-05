@@ -3,6 +3,8 @@ name = "postgres-operator"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "MIT"
+repository = "https://github.com/anjosluc/k8s-postgres-operator"
 
 [lib]
 name = "postgres_operator"

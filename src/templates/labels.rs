@@ -17,9 +17,9 @@ pub const LABEL_INSTANCE: &str = "app.kubernetes.io/instance";
 /// Tool that manages the object, so hand edits are recognisable.
 pub const LABEL_MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 /// Cluster selector key; stable enough for a StatefulSet selector.
-pub const LABEL_CLUSTER: &str = "postgres.gympass.com/cluster";
+pub const LABEL_CLUSTER: &str = "postgres.example.com/cluster";
 /// Role label the reconciler patches onto pods; the primary Service selects on it.
-pub const LABEL_ROLE: &str = "postgres.gympass.com/role";
+pub const LABEL_ROLE: &str = "postgres.example.com/role";
 /// Value of [`LABEL_ROLE`] on the primary pod.
 pub const ROLE_PRIMARY: &str = "primary";
 /// Value of [`LABEL_ROLE`] on every other pod.
@@ -95,7 +95,7 @@ mod tests {
                     "postgres-operator".to_string()
                 ),
                 (
-                    "postgres.gympass.com/cluster".to_string(),
+                    "postgres.example.com/cluster".to_string(),
                     "orders".to_string()
                 ),
             ])
@@ -120,11 +120,11 @@ mod tests {
                     "postgres-operator".to_string()
                 ),
                 (
-                    "postgres.gympass.com/cluster".to_string(),
+                    "postgres.example.com/cluster".to_string(),
                     "orders".to_string()
                 ),
                 (
-                    "postgres.gympass.com/role".to_string(),
+                    "postgres.example.com/role".to_string(),
                     "primary".to_string()
                 ),
             ])
@@ -136,7 +136,7 @@ mod tests {
         assert_eq!(
             owner_reference("orders", "9b1deb4d-3b77-4ade-9dbe-0b37c1629999"),
             OwnerReference {
-                api_version: "postgres.gympass.com/v1alpha1".to_string(),
+                api_version: "postgres.example.com/v1alpha1".to_string(),
                 kind: "PostgresCluster".to_string(),
                 name: "orders".to_string(),
                 uid: "9b1deb4d-3b77-4ade-9dbe-0b37c1629999".to_string(),

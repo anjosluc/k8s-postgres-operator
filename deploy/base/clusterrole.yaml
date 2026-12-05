@@ -8,10 +8,10 @@ metadata:
 rules:
   # The reconciled resource, plus its status subresource: the reconciler writes
   # status with SSA, which the API server authorises separately from the object.
-  - apiGroups: ["postgres.gympass.com"]
+  - apiGroups: ["postgres.example.com"]
     resources: ["postgresclusters"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["postgres.gympass.com"]
+  - apiGroups: ["postgres.example.com"]
     resources: ["postgresclusters/status"]
     verbs: ["get", "update", "patch"]
   # Child resources the operator converges for every cluster, in all namespaces.

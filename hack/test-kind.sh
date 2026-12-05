@@ -21,10 +21,10 @@ CLUSTER_NAME="${CLUSTER_NAME:-pgop-e2e}"
 NAMESPACE="${NAMESPACE:-demo}"
 OPERATOR_NAMESPACE="${OPERATOR_NAMESPACE:-postgres-operator}"
 OPERATOR_IMAGE="${OPERATOR_IMAGE:-postgres-operator:dev}"
-CRD_NAME="postgresclusters.postgres.gympass.com"
-LABEL_CLUSTER="postgres.gympass.com/cluster"
+CRD_NAME="postgresclusters.postgres.example.com"
+LABEL_CLUSTER="postgres.example.com/cluster"
 # The dots in the label key must be escaped for jsonpath to see one key.
-JSONPATH_ROLE='jsonpath={.metadata.labels.postgres\.gympass\.com/role}'
+JSONPATH_ROLE='jsonpath={.metadata.labels.postgres\.example\.com/role}'
 # How long a cluster may take to report Ready. Cold postgres image pulls and
 # initdb dominate this; the HA cluster pays them once and reuses the image.
 CLUSTER_READY_TIMEOUT="${CLUSTER_READY_TIMEOUT:-420s}"

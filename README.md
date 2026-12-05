@@ -86,7 +86,7 @@ KUBECONFIG=~/.kube/config RUST_LOG=info cargo run --release
 ## The resource
 
 ```yaml
-apiVersion: postgres.gympass.com/v1alpha1
+apiVersion: postgres.example.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: ha
@@ -153,7 +153,7 @@ One reconcile loop per `PostgresCluster`, idempotent, in this order:
    The postgres container keeps the official image's entrypoint and only
    appends `-c config_file=...`.
 5. Ensure the Services: `<name>-headless` (governing, all pods), `<name>` (the
-   primary: it selects `postgres.gympass.com/role: primary`), and
+   primary: it selects `postgres.example.com/role: primary`), and
    `<name>-metrics` when `metrics.enabled`.
 6. Patch pod role labels — `role=primary` on `<name>-0`, `role=replica` on the
    rest. That is the whole of v1's "routing": the primary Service follows the

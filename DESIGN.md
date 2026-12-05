@@ -25,13 +25,13 @@
 
 ## CRD
 
-Group `postgres.gympass.com`, version `v1alpha1`, kind `PostgresCluster`,
+Group `postgres.example.com`, version `v1alpha1`, kind `PostgresCluster`,
 namespaced, short name `pgc`.
 
 Example:
 
 ```yaml
-apiVersion: postgres.gympass.com/v1alpha1
+apiVersion: postgres.example.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: orders
@@ -102,7 +102,7 @@ All carry ownerReferences -> the CR, and labels:
 `app.kubernetes.io/name: postgres-operator`,
 `app.kubernetes.io/instance: <name>`,
 `app.kubernetes.io/managed-by: postgres-operator`,
-`postgres.gympass.com/cluster: <name>`.
+`postgres.example.com/cluster: <name>`.
 
 1. **Secret `<name>-superuser`** — `username: postgres`, `password` (generated
    32-char alphanumeric; create once, never overwrite an existing one).
@@ -121,7 +121,7 @@ All carry ownerReferences -> the CR, and labels:
 5. **StatefulSet `<name>`** — mechanism below.
 6. **Service `<name>-headless`** — clusterIP: None, selects all pods.
 7. **Service `<name>`** (primary) — selector
-   `postgres.gympass.com/role: primary`; the operator patches pod labels each
+   `postgres.example.com/role: primary`; the operator patches pod labels each
    reconcile (pod 0 -> `primary`, others -> `replica`).
 8. **Service `<name>-metrics`** — only when `metrics.enabled`.
 

@@ -1,6 +1,6 @@
 # Primary plus two streaming replicas, with the exporter sidecar. Used by
 # hack/test-kind.sh, which expects this name and namespace.
-apiVersion: postgres.gympass.com/v1alpha1
+apiVersion: postgres.example.com/v1alpha1
 kind: PostgresCluster
 metadata:
   name: ha
